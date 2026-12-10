@@ -1,0 +1,234 @@
+CC = gcc
+HOST_COMP = mpicc
+NVCC = nvcc
+ARCH = sm_60
+CFLAGS = -O2 -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra
+BENCH_HOST = polus-c2-ib.bmc.hpc.cs.msu.ru
+SEQ_WALL = 00:05
+BSUB = bsub -K -q short -W $(JOB_WALL) -m "$(BENCH_HOST)"
+JOB_WALL = 00:05
+CORE = span[hosts=1] affinity[core(1)]
+OUT = $(CURDIR)/gpu_report_c2
+DELTA = 1e-8
+REPEAT = 1
+SMPI = /polusfs/setenv/setup.SMPI
+
+ifeq ($(strip $(OUT)),)
+$(error OUT must not be empty)
+endif
+
+.NOTPARALLEL:
+
+all: sequential_profile openmp_profile mpi_profile hybrid_profile mpi_cuda
+
+sequential_profile: sequential_profile.c Makefile.c2
+	$(CC) $(CFLAGS) sequential_profile.c -lm -o sequential_profile
+
+openmp_profile: openmp_profile.c Makefile.c2
+	$(CC) $(CFLAGS) -fopenmp openmp_profile.c -lm -o openmp_profile
+
+mpi_profile: mpi_profile.c Makefile.c2
+	$(HOST_COMP) $(CFLAGS) mpi_profile.c -lm -o mpi_profile
+
+hybrid_profile: hybrid_profile.c Makefile.c2
+	$(HOST_COMP) $(CFLAGS) -fopenmp hybrid_profile.c -lm -o hybrid_profile
+
+mpi_cuda: mpi_cuda.cu Makefile.c2
+	$(NVCC) -O2 -arch=$(ARCH) -ccbin $(HOST_COMP) mpi_cuda.cu -o mpi_cuda
+
+check_gpu2: mpi_cuda
+	mkdir -p "$(OUT)/check_gpu2"
+	: > "$(OUT)/check_gpu2/run.out"
+	: > "$(OUT)/check_gpu2/run.err"
+	printf '%s\n' '#!/bin/bash' \
+		'exec > "$(OUT)/check_gpu2/run.out" 2> "$(OUT)/check_gpu2/run.err"' \
+		'source "$(SMPI)" || exit 1' \
+		'export OMP_NUM_THREADS=1' \
+		'command -v mpiexec' \
+		'mpiexec --version' \
+		'bjobs -l -gpu "$$LSB_JOBID"' \
+		'nvidia-smi' \
+		'mpiexec env CUDA_VISIBLE_DEVICES=0,1 /bin/sh -c '\''printf "rank=%s local_rank=%s CUDA_VISIBLE_DEVICES=<%s>\n" "$$OMPI_COMM_WORLD_RANK" "$$OMPI_COMM_WORLD_LOCAL_RANK" "$${CUDA_VISIBLE_DEVICES-UNSET}"'\''' \
+		'exec mpiexec env CUDA_VISIBLE_DEVICES=0,1 "$(CURDIR)/mpi_cuda" 80 80 $(DELTA) "$(OUT)/check_gpu2/solution.dat"' \
+		| $(BSUB) -n 2 -R '$(CORE)' -gpu 'num=2:mode=shared:j_exclusive=yes' \
+		-o "$(OUT)/check_gpu2/lsf.%J.out" -e "$(OUT)/check_gpu2/lsf.%J.err" \
+		|| { job_status=$$?; cat "$(OUT)/check_gpu2/run.out" "$(OUT)/check_gpu2/run.err"; exit $$job_status; }
+	cat "$(OUT)/check_gpu2/run.out" "$(OUT)/check_gpu2/run.err"
+
+check: all
+	mkdir -p "$(OUT)/check"
+	$(BSUB) -n 1 -R '$(CORE)' -o "$(OUT)/check/seq.%J.out" -e "$(OUT)/check/seq.%J.err" "$(CURDIR)/sequential_profile" 80 80 $(DELTA) "$(OUT)/check/seq.dat"
+	printf '%s\n' '#!/bin/bash' 'source "$(SMPI)" || exit 1' 'OMP_NUM_THREADS=1 mpiexec "$(CURDIR)/mpi_cuda" 80 80 $(DELTA) "$(OUT)/check/gpu1.dat"' | $(BSUB) -n 1 -R '$(CORE)' -gpu 'num=1:mode=shared:j_exclusive=yes' -o "$(OUT)/check/gpu1.%J.out" -e "$(OUT)/check/gpu1.%J.err"
+	printf '%s\n' '#!/bin/bash' 'source "$(SMPI)" || exit 1' 'OMP_NUM_THREADS=1 mpiexec env CUDA_VISIBLE_DEVICES=0,1 "$(CURDIR)/mpi_cuda" 80 80 $(DELTA) "$(OUT)/check/gpu2.dat"' | $(BSUB) -n 2 -R '$(CORE)' -gpu 'num=2:mode=shared:j_exclusive=yes' -o "$(OUT)/check/gpu2.%J.out" -e "$(OUT)/check/gpu2.%J.err"
+	paste "$(OUT)/check/seq.dat" "$(OUT)/check/gpu1.dat" | awk -v report="$(OUT)/check/compare_gpu1.txt" 'NF == 8 {d = $$3 - $$7; if (d < 0) d = -d; if (d > m) m = d; n++; if ($$1 != $$5 || $$2 != $$6 || $$4 != $$8) bad = 1} END {s = sprintf("GPU1: points=%d max_abs=%.12e grid_equal=%d", n, m, !bad); print s; print s > report; exit (n != 6561 || bad || m > 1e-7)}'
+	paste "$(OUT)/check/seq.dat" "$(OUT)/check/gpu2.dat" | awk -v report="$(OUT)/check/compare_gpu2.txt" 'NF == 8 {d = $$3 - $$7; if (d < 0) d = -d; if (d > m) m = d; n++; if ($$1 != $$5 || $$2 != $$6 || $$4 != $$8) bad = 1} END {s = sprintf("GPU2: points=%d max_abs=%.12e grid_equal=%d", n, m, !bad); print s; print s > report; exit (n != 6561 || bad || m > 1e-7)}'
+	grep -hE '^(mode=|gpu rank=)' "$(OUT)/check/"*.out > "$(OUT)/check/results.txt"
+	cat "$(OUT)/check/results.txt"
+
+run: check
+	$(MAKE) -f Makefile.c2 run_once REPEAT=1
+	$(MAKE) -f Makefile.c2 run_once REPEAT=2
+	$(MAKE) -f Makefile.c2 run_once REPEAT=3
+	$(MAKE) -f Makefile.c2 results
+
+run_once: all
+	mkdir -p "$(OUT)"
+	$(BSUB) -n 1 -R '$(CORE)' -o "$(OUT)/seq_400_600_r$(REPEAT).%J.out" -e "$(OUT)/seq_400_600_r$(REPEAT).%J.err" "$(CURDIR)/sequential_profile" 400 600 $(DELTA)
+	$(BSUB) -n 1 -R 'span[hosts=1] affinity[core(20)]' -o "$(OUT)/omp_400_600_r$(REPEAT).%J.out" -e "$(OUT)/omp_400_600_r$(REPEAT).%J.err" env OMP_NUM_THREADS=20 OMP_DYNAMIC=FALSE /polusfs/lsf/openmp/launchOpenMP.py "$(CURDIR)/openmp_profile" 400 600 $(DELTA)
+	$(BSUB) -n 20 -R '$(CORE)' -o "$(OUT)/mpi_400_600_r$(REPEAT).%J.out" -e "$(OUT)/mpi_400_600_r$(REPEAT).%J.err" mpiexec "$(CURDIR)/mpi_profile" 400 600 $(DELTA)
+	$(BSUB) -n 20 -R 'span[hosts=1] affinity[core(1):cpubind=thread]' -o "$(OUT)/hybrid_400_600_r$(REPEAT).%J.out" -e "$(OUT)/hybrid_400_600_r$(REPEAT).%J.err" env OMP_NUM_THREADS=8 OMP_DYNAMIC=FALSE OMP_PROC_BIND=TRUE mpiexec "$(CURDIR)/hybrid_profile" 400 600 $(DELTA)
+	printf '%s\n' '#!/bin/bash' 'source "$(SMPI)" || exit 1' 'OMP_NUM_THREADS=1 mpiexec "$(CURDIR)/mpi_cuda" 400 600 $(DELTA)' | $(BSUB) -n 1 -R '$(CORE)' -gpu 'num=1:mode=shared:j_exclusive=yes' -o "$(OUT)/gpu1_400_600_r$(REPEAT).%J.out" -e "$(OUT)/gpu1_400_600_r$(REPEAT).%J.err"
+	printf '%s\n' '#!/bin/bash' 'source "$(SMPI)" || exit 1' 'OMP_NUM_THREADS=1 mpiexec env CUDA_VISIBLE_DEVICES=0,1 "$(CURDIR)/mpi_cuda" 400 600 $(DELTA)' | $(BSUB) -n 2 -R '$(CORE)' -gpu 'num=2:mode=shared:j_exclusive=yes' -o "$(OUT)/gpu2_400_600_r$(REPEAT).%J.out" -e "$(OUT)/gpu2_400_600_r$(REPEAT).%J.err"
+	$(BSUB) -n 1 -R '$(CORE)' -o "$(OUT)/seq_800_1200_r$(REPEAT).%J.out" -e "$(OUT)/seq_800_1200_r$(REPEAT).%J.err" "$(CURDIR)/sequential_profile" 800 1200 $(DELTA)
+	$(BSUB) -n 1 -R 'span[hosts=1] affinity[core(20)]' -o "$(OUT)/omp_800_1200_r$(REPEAT).%J.out" -e "$(OUT)/omp_800_1200_r$(REPEAT).%J.err" env OMP_NUM_THREADS=20 OMP_DYNAMIC=FALSE /polusfs/lsf/openmp/launchOpenMP.py "$(CURDIR)/openmp_profile" 800 1200 $(DELTA)
+	$(BSUB) -n 20 -R '$(CORE)' -o "$(OUT)/mpi_800_1200_r$(REPEAT).%J.out" -e "$(OUT)/mpi_800_1200_r$(REPEAT).%J.err" mpiexec "$(CURDIR)/mpi_profile" 800 1200 $(DELTA)
+	$(BSUB) -n 20 -R 'span[hosts=1] affinity[core(1):cpubind=thread]' -o "$(OUT)/hybrid_800_1200_r$(REPEAT).%J.out" -e "$(OUT)/hybrid_800_1200_r$(REPEAT).%J.err" env OMP_NUM_THREADS=8 OMP_DYNAMIC=FALSE OMP_PROC_BIND=TRUE mpiexec "$(CURDIR)/hybrid_profile" 800 1200 $(DELTA)
+	printf '%s\n' '#!/bin/bash' 'source "$(SMPI)" || exit 1' 'OMP_NUM_THREADS=1 mpiexec "$(CURDIR)/mpi_cuda" 800 1200 $(DELTA)' | $(BSUB) -n 1 -R '$(CORE)' -gpu 'num=1:mode=shared:j_exclusive=yes' -o "$(OUT)/gpu1_800_1200_r$(REPEAT).%J.out" -e "$(OUT)/gpu1_800_1200_r$(REPEAT).%J.err"
+	printf '%s\n' '#!/bin/bash' 'source "$(SMPI)" || exit 1' 'OMP_NUM_THREADS=1 mpiexec env CUDA_VISIBLE_DEVICES=0,1 "$(CURDIR)/mpi_cuda" 800 1200 $(DELTA)' | $(BSUB) -n 2 -R '$(CORE)' -gpu 'num=2:mode=shared:j_exclusive=yes' -o "$(OUT)/gpu2_800_1200_r$(REPEAT).%J.out" -e "$(OUT)/gpu2_800_1200_r$(REPEAT).%J.err"
+
+results:
+	grep -hE '^(mode=|gpu rank=)' "$(OUT)/"*.out > "$(OUT)/results.txt"
+	cat "$(OUT)/results.txt"
+
+clean:
+	rm -f sequential_profile openmp_profile mpi_profile hybrid_profile mpi_cuda
+
+.PHONY: all check check_gpu2 run run_once results clean
+
+ACT_DIR = $(CURDIR)/gpu_activity_c2
+ACT_CASES = 400_600_1 400_600_2 800_1200_1 800_1200_2
+ACT_RUNS = $(addsuffix _r1,$(ACT_CASES)) $(addsuffix _r2,$(ACT_CASES)) $(addsuffix _r3,$(ACT_CASES))
+ACT_PATHS = $(addprefix $(ACT_DIR)/,$(ACT_RUNS))
+ACT_TIMES = $(addsuffix /timing.ok,$(ACT_PATHS))
+ACT_COUNTERS = $(addsuffix /counters.ok,$(ACT_PATHS))
+ACT_SM = $(addsuffix /sm.ok,$(ACT_PATHS))
+ACT_PROBE = $(ACT_DIR)/800_1200_1_r1
+
+SIZE_PROFILE_DIR = $(CURDIR)/gpu_size_timing_c2
+SIZE_CASES = 1200_1800_1 1200_1800_2 3200_2400_1 3200_2400_2
+SIZE_RUNS = $(addsuffix _r1,$(SIZE_CASES)) $(addsuffix _r2,$(SIZE_CASES)) $(addsuffix _r3,$(SIZE_CASES))
+SIZE_TIMES = $(addsuffix /timing.ok,$(addprefix $(SIZE_PROFILE_DIR)/,$(SIZE_RUNS)))
+
+size_timing: $(SIZE_TIMES)
+	@cat $(SIZE_TIMES) > "$(SIZE_PROFILE_DIR)/results.txt.tmp" && mv "$(SIZE_PROFILE_DIR)/results.txt.tmp" "$(SIZE_PROFILE_DIR)/results.txt"
+	@echo "$(SIZE_PROFILE_DIR)/results.txt"
+
+gpu_probe: $(ACT_PROBE)/timing.ok $(ACT_PROBE)/counters.ok
+
+gpu_timing: $(ACT_TIMES)
+	@cat $(ACT_TIMES) > "$(ACT_DIR)/timing_results.txt"
+
+gpu_sm: $(ACT_PROBE)/sm.ok $(ACT_SM)
+	@cat $(ACT_SM) > "$(ACT_DIR)/sm_results.txt"
+
+gpu_continue:
+	@test -x "$(CURDIR)/mpi_cuda" || { echo "Missing executable $(CURDIR)/mpi_cuda"; exit 1; }
+	@status=0; $(MAKE) -f Makefile.c2 -o mpi_cuda -o gpu_activity.py gpu_timing gpu_sm || status=$$?; \
+	$(MAKE) -f Makefile.c2 gpu_pack || exit 1; exit $$status
+
+gpu_profile: gpu_probe $(ACT_TIMES) $(ACT_COUNTERS)
+	@cat $(ACT_TIMES) $(ACT_COUNTERS) > "$(ACT_DIR)/results.txt"
+	@$(MAKE) -f Makefile.c2 gpu_pack
+
+gpu_pack:
+	@tar -czf "$(CURDIR)/gpu_activity_c2.tar.gz" -C "$(CURDIR)" gpu_activity_c2
+	@echo "$(CURDIR)/gpu_activity_c2.tar.gz"
+
+ACT_RUN = $(notdir $(@D))
+ACT_FIELDS = $(subst _, ,$(ACT_RUN))
+ACT_M = $(word 1,$(ACT_FIELDS))
+ACT_N = $(word 2,$(ACT_FIELDS))
+ACT_GPUS = $(word 3,$(ACT_FIELDS))
+ACT_KIND = $(basename $(@F))
+ACT_MASK_1 =
+ACT_MASK_2 = env CUDA_VISIBLE_DEVICES=0,1
+ACT_FLAGS_timing = --print-gpu-summary
+ACT_SAMPLES_400 = 79|394|709
+ACT_SAMPLES_800 = 152|762|1372
+ACT_FLAGS_counters = --kernels "::(product|trial|advance):^($(ACT_SAMPLES_$(ACT_M)))$$" --metrics sm_efficiency,achieved_occupancy,dram_read_throughput,dram_write_throughput
+ACT_MID_400 = 394
+ACT_MID_800 = 762
+ACT_FLAGS_sm = --replay-mode disabled --kernels "::product:$(ACT_MID_$(ACT_M))" --metrics sm_efficiency
+
+$(ACT_TIMES) $(ACT_COUNTERS) $(ACT_SM): mpi_cuda gpu_activity.py
+$(SIZE_TIMES): | mpi_cuda gpu_activity.py
+
+$(ACT_TIMES) $(ACT_COUNTERS) $(ACT_SM) $(SIZE_TIMES):
+	@mkdir -p "$(@D)"
+	@printf '%s\n' '#!/bin/bash' 'set -e' 'source "$(SMPI)"' 'export LC_ALL=C OMP_NUM_THREADS=1' \
+		'jobdir="$(@D)/$(ACT_KIND).$$LSB_JOBID"' 'mkdir "$$jobdir"' \
+		'exec > "$$jobdir/job.log" 2>&1' 'hostname' 'nvidia-smi -L' 'nvprof --version' \
+		'if [ "$(ACT_KIND)/$(ACT_RUN)" = "sm/800_1200_1_r1" ]; then grep -i ProfilingAdmin /proc/driver/nvidia/params || :; fi' \
+		'mpiexec $(ACT_MASK_$(ACT_GPUS)) sh -c '\''exec nvprof --devices "$$OMPI_COMM_WORLD_LOCAL_RANK" "$$@"'\'' sh --csv --normalized-time-unit us --profile-api-trace none $(ACT_FLAGS_$(ACT_KIND)) --log-file "$$jobdir/rank%q{OMPI_COMM_WORLD_RANK}.csv" "$(CURDIR)/mpi_cuda" $(ACT_M) $(ACT_N) $(DELTA) > "$$jobdir/solver.txt"' \
+		'if command -v python3 >/dev/null; then py=python3; else py=python; fi' \
+		'"$$py" "$(CURDIR)/gpu_activity.py" "$$jobdir" $(ACT_RUN) $(ACT_KIND) > "$$jobdir/summary.txt"' \
+		'cp "$$jobdir/summary.txt" "$@.$$LSB_JOBID.tmp" && mv "$@.$$LSB_JOBID.tmp" "$@"' \
+		| $(BSUB) -n $(ACT_GPUS) -R '$(CORE)' -gpu 'num=$(ACT_GPUS):mode=shared:j_exclusive=yes' \
+		-o "$(@D)/$(ACT_KIND).%J.out" -e "$(@D)/$(ACT_KIND).%J.err"
+	@cat "$@"
+
+.PHONY: gpu_probe gpu_timing gpu_profile gpu_sm gpu_continue gpu_pack size_timing
+
+LARGE_DIR = $(CURDIR)/gpu_report_c2_1200_1800
+BIG_DIR = $(CURDIR)/gpu_report_c2_3200_2400
+LARGE_CASES = seq omp mpi hybrid gpu1 gpu2
+LARGE_RUNS = $(addsuffix _r1,$(LARGE_CASES)) $(addsuffix _r2,$(LARGE_CASES)) $(addsuffix _r3,$(LARGE_CASES))
+LARGE_DONE = $(addprefix $(LARGE_DIR)/,$(addsuffix .ok,$(LARGE_RUNS)))
+BIG_DONE = $(addprefix $(BIG_DIR)/,$(addsuffix .ok,$(LARGE_RUNS)))
+LARGE_CASE = $(firstword $(subst _, ,$(basename $(@F))))
+LARGE_MODE = $(if $(filter gpu1 gpu2,$(LARGE_CASE)),mpi_cuda,$(LARGE_CASE))
+
+LARGE_RES_seq = -n 1 -R '$(CORE)'
+LARGE_RES_omp = -n 1 -R 'span[hosts=1] affinity[core(20)]'
+LARGE_RES_mpi = -n 20 -R '$(CORE)'
+LARGE_RES_hybrid = -n 20 -R 'span[hosts=1] affinity[core(1):cpubind=thread]'
+LARGE_RES_gpu1 = -n 1 -R '$(CORE)' -gpu 'num=1:mode=shared:j_exclusive=yes'
+LARGE_RES_gpu2 = -n 2 -R '$(CORE)' -gpu 'num=2:mode=shared:j_exclusive=yes'
+
+LARGE_CMD_seq = "$(CURDIR)/sequential_profile"
+LARGE_CMD_omp = env OMP_NUM_THREADS=20 OMP_DYNAMIC=FALSE /polusfs/lsf/openmp/launchOpenMP.py "$(CURDIR)/openmp_profile"
+LARGE_CMD_mpi = mpiexec "$(CURDIR)/mpi_profile"
+LARGE_CMD_hybrid = env OMP_NUM_THREADS=8 OMP_DYNAMIC=FALSE OMP_PROC_BIND=TRUE mpiexec "$(CURDIR)/hybrid_profile"
+LARGE_CMD_gpu1 = OMP_NUM_THREADS=1 mpiexec "$(CURDIR)/mpi_cuda"
+LARGE_CMD_gpu2 = OMP_NUM_THREADS=1 mpiexec env CUDA_VISIBLE_DEVICES=0,1 "$(CURDIR)/mpi_cuda"
+
+run_1200: $(LARGE_DONE)
+run_1200: SUMMARY = $(LARGE_DIR)/results.txt
+
+gpu_3200: $(filter $(BIG_DIR)/gpu%,$(BIG_DONE))
+gpu_3200: SUMMARY = $(BIG_DIR)/gpu_results.txt
+
+parallel_3200: $(filter-out $(BIG_DIR)/seq_%,$(BIG_DONE))
+parallel_3200: SUMMARY = $(BIG_DIR)/parallel_results.txt
+
+run_3200: $(BIG_DONE)
+run_3200: SUMMARY = $(BIG_DIR)/results.txt
+
+run_1200 gpu_3200 parallel_3200 run_3200:
+	@cat $^ > "$(SUMMARY).$$$$.tmp" && mv "$(SUMMARY).$$$$.tmp" "$(SUMMARY)"
+	@echo "$(SUMMARY)"
+
+$(LARGE_DIR) $(BIG_DIR):
+	@mkdir -p "$@"
+
+$(LARGE_DONE): GRID_M = 1200
+$(LARGE_DONE): GRID_N = 1800
+$(LARGE_DONE): | all $(LARGE_DIR)
+$(BIG_DONE): GRID_M = 3200
+$(BIG_DONE): GRID_N = 2400
+$(BIG_DONE): | all $(BIG_DIR)
+$(filter $(BIG_DIR)/seq_%,$(BIG_DONE)): JOB_WALL = $(SEQ_WALL)
+
+$(LARGE_DONE) $(BIG_DONE):
+	@echo "$(GRID_M)x$(GRID_N) $(basename $(@F))"
+	@printf '%s\n' '#!/bin/bash' 'set -e' \
+		'case "$(LARGE_CASE)" in gpu1|gpu2) source "$(SMPI)";; esac' \
+		'raw="$(basename $@).$$LSB_JOBID.txt"' \
+		'$(LARGE_CMD_$(LARGE_CASE)) $(GRID_M) $(GRID_N) $(DELTA) > "$$raw"' \
+		'test "$$(grep -Ec "^mode=$(LARGE_MODE) M=$(GRID_M) N=$(GRID_N) .* converged=1$$" "$$raw")" = 1' \
+		'grep -E "^(mode=|gpu rank=)" "$$raw" > "$@.$$LSB_JOBID.tmp"' \
+		'mv "$@.$$LSB_JOBID.tmp" "$@"' \
+		| $(BSUB) $(LARGE_RES_$(LARGE_CASE)) -o "$(basename $@).%J.out" -e "$(basename $@).%J.err"
+	@cat "$@"
+
+.PHONY: run_1200 gpu_3200 parallel_3200 run_3200

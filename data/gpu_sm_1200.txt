@@ -1,0 +1,20 @@
+FP64 operations per interior node per iteration: product=11 trial=11 advance=7
+Counting +, -, *, / as one operation each; FMA counts as two.
+Pointwise work only; warp reductions, initialization and final residual excluded.
+interior_nodes=2157001 iterations=2257 pointwise_flop=141182186453
+run=1 time_s=1.613304 effective_GFLOP_s=87.511
+run=2 time_s=1.612676 effective_GFLOP_s=87.545
+run=3 time_s=1.612470 effective_GFLOP_s=87.556
+mean_time_s=1.612817 work_over_mean_time_GFLOP_s=87.538
+run=r1 job=1653616
+kernel=product sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=54.97 sm_mean_pct=98.16 window_ns=117472 zero_ns_blocks=0
+kernel=trial sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=55.51 sm_mean_pct=99.12 window_ns=185184 zero_ns_blocks=0
+kernel=advance sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=55.40 sm_mean_pct=98.92 window_ns=278208 zero_ns_blocks=0
+run=r2 job=1653618
+kernel=product sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=55.05 sm_mean_pct=98.31 window_ns=116576 zero_ns_blocks=0
+kernel=trial sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=55.59 sm_mean_pct=99.26 window_ns=184928 zero_ns_blocks=0
+kernel=advance sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=55.34 sm_mean_pct=98.82 window_ns=278720 zero_ns_blocks=0
+run=r3 job=1653619
+kernel=product sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=55.11 sm_mean_pct=98.42 window_ns=117472 zero_ns_blocks=0
+kernel=trial sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=55.70 sm_mean_pct=99.46 window_ns=184992 zero_ns_blocks=0
+kernel=advance sms=56 blocks=4096 iteration=1129 sm_seen=56 sm_peak=56 sm_mean=55.49 sm_mean_pct=99.09 window_ns=277728 zero_ns_blocks=0

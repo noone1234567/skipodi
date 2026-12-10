@@ -1,0 +1,9 @@
+timing M=1200 N=1800 gpus=1 repeat=r1 rank=0 solver_s=1.811859 kernel_s=1.323925 kernel_active_pct=73.07
+timing M=1200 N=1800 gpus=2 repeat=r1 rank=0 solver_s=1.406652 kernel_s=0.701793 kernel_active_pct=49.89
+timing M=1200 N=1800 gpus=2 repeat=r1 rank=1 solver_s=1.406652 kernel_s=0.698116 kernel_active_pct=49.63
+timing M=1200 N=1800 gpus=1 repeat=r2 rank=0 solver_s=1.811576 kernel_s=1.323892 kernel_active_pct=73.08
+timing M=1200 N=1800 gpus=2 repeat=r2 rank=0 solver_s=1.411914 kernel_s=0.701643 kernel_active_pct=49.69
+timing M=1200 N=1800 gpus=2 repeat=r2 rank=1 solver_s=1.411914 kernel_s=0.697071 kernel_active_pct=49.37
+timing M=1200 N=1800 gpus=1 repeat=r3 rank=0 solver_s=1.810407 kernel_s=1.323695 kernel_active_pct=73.12
+timing M=1200 N=1800 gpus=2 repeat=r3 rank=0 solver_s=1.406678 kernel_s=0.701537 kernel_active_pct=49.87
+timing M=1200 N=1800 gpus=2 repeat=r3 rank=1 solver_s=1.406678 kernel_s=0.697189 kernel_active_pct=49.56

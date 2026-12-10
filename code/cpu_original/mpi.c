@@ -1,0 +1,339 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <limits.h>
+#include <mpi.h>
+
+int nx, ny, width, left, right, down, up;
+double hx, hy, cx, cy;
+MPI_Comm cart;
+MPI_Datatype column;
+
+double fraction(double x, double y)
+{
+    double xl = x - hx / 2, xr = x + hx / 2;
+    double yl = y - hy / 2, yr = y + hy / 2;
+    double a, b, s;
+
+    if (xl >= 0 && yl >= 0 && yr <= 3 && 3 * xr + yr <= 9)
+        return 1;
+    if (xr <= 0 || yr <= 0 || yl >= 3 || 3 * xl + yl >= 9)
+        return 0;
+    xl = fmax(xl, 0);
+    xr = fmin(xr, 3);
+    yl = fmax(yl, 0);
+    yr = fmin(yr, 3);
+    if (xl >= xr || yl >= yr)
+        return 0;
+    s = (xr - xl) * fmax(0, fmin(yr, 9 - 3 * xr) - yl);
+    a = fmax(yl, 9 - 3 * xr);
+    b = fmin(yr, 9 - 3 * xl);
+    if (b > a)
+        s += (b - a) * ((3 - a / 3 - xl) + (3 - b / 3 - xl)) / 2;
+    return fmax(0, fmin(1, s / (hx * hy)));
+}
+
+int read_size(const char *s)
+{
+    char *end;
+    long n = strtol(s, &end, 10);
+    return *s && !*end && n >= 2 && n <= INT_MAX - 2 ? (int)n : 0;
+}
+
+void split(int n, int parts, int coord, int *first, int *count)
+{
+    int q = n / parts, r = n % parts;
+    *count = q + (coord < r);
+    *first = 1 + coord * q + (coord < r ? coord : r);
+}
+
+int process_grid(int M, int N, int procs, int dims[2])
+{
+    double best = 3;
+    dims[0] = dims[1] = 0;
+    for (int px = 1; px <= procs; px++) {
+        if (procs % px)
+            continue;
+        int py = procs / px;
+        int xmin = M / px, xmax = xmin + (M % px != 0);
+        int ymin = N / py, ymax = ymin + (N % py != 0);
+        if (!xmin || !ymin)
+            continue;
+        double ratio = fmax((double)xmax / ymin, (double)ymax / xmin);
+        if (ratio <= 2 && ratio < best) {
+            best = ratio;
+            dims[0] = px;
+            dims[1] = py;
+        }
+    }
+    return dims[0] != 0;
+}
+
+void exchange(double *v)
+{
+    MPI_Sendrecv(v + width + 1, 1, column, left, 0,
+                 v + width + nx + 1, 1, column, right, 0,
+                 cart, MPI_STATUS_IGNORE);
+    MPI_Sendrecv(v + width + nx, 1, column, right, 1,
+                 v + width, 1, column, left, 1,
+                 cart, MPI_STATUS_IGNORE);
+    MPI_Sendrecv(v + width + 1, nx, MPI_DOUBLE, down, 2,
+                 v + (size_t)(ny + 1) * width + 1, nx, MPI_DOUBLE, up, 2,
+                 cart, MPI_STATUS_IGNORE);
+    MPI_Sendrecv(v + (size_t)ny * width + 1, nx, MPI_DOUBLE, up, 3,
+                 v + 1, nx, MPI_DOUBLE, down, 3,
+                 cart, MPI_STATUS_IGNORE);
+}
+
+double A(const double *v, const double *d, size_t k)
+{
+    return d[k] * v[k] - cx * (v[k - 1] + v[k + 1])
+                          - cy * (v[k - width] + v[k + width]);
+}
+
+int save_solution(const char *name, const double *w, int M, int N,
+                  int rank, int procs, const int dims[2])
+{
+    MPI_Datatype block;
+    int error = 0;
+    MPI_Type_vector(ny, nx, width, MPI_DOUBLE, &block);
+    MPI_Type_commit(&block);
+
+    if (rank != 0) {
+        MPI_Send(w + width + 1, 1, block, 0, 10, cart);
+    } else {
+        size_t stride = (size_t)M + 1;
+        double *all = calloc(stride * ((size_t)N + 1), sizeof(double));
+        if (!all) {
+            fprintf(stderr, "Not enough memory to save solution\n");
+            MPI_Abort(cart, 1);
+        }
+        for (int q = 0; q < procs; q++) {
+            int coords[2], x0, y0, sx, sy;
+            MPI_Cart_coords(cart, q, 2, coords);
+            split(M, dims[0], coords[0], &x0, &sx);
+            split(N, dims[1], coords[1], &y0, &sy);
+            if (q == 0) {
+                for (int j = 0; j < sy; j++)
+                    for (int i = 0; i < sx; i++)
+                        all[(size_t)(y0 + j) * stride + x0 + i] =
+                            w[(size_t)(j + 1) * width + i + 1];
+            } else {
+                MPI_Datatype target;
+                MPI_Type_vector(sy, sx, M + 1, MPI_DOUBLE, &target);
+                MPI_Type_commit(&target);
+                MPI_Recv(all + (size_t)y0 * stride + x0, 1, target,
+                         q, 10, cart, MPI_STATUS_IGNORE);
+                MPI_Type_free(&target);
+            }
+        }
+        FILE *file = fopen(name, "w");
+        if (!file) {
+            perror(name);
+            error = 1;
+        } else {
+            fprintf(file, "# x y u inside_D\n");
+            for (int j = 0; j <= N; j++) {
+                double y = -1 + j * hy;
+                for (int i = 0; i <= M; i++) {
+                    double x = -1 + i * hx;
+                    int inside = x >= -1e-12 && y >= -1e-12
+                              && y <= 3 + 1e-12 && 3 * x + y <= 9 + 1e-12;
+                    fprintf(file, "%.16g %.16g %.16g %d\n", x, y,
+                            all[(size_t)j * stride + i] + sin(x + y), inside);
+                }
+                fprintf(file, "\n");
+            }
+            error = ferror(file) != 0;
+            if (fclose(file) != 0)
+                error = 1;
+            if (error)
+                fprintf(stderr, "Cannot write solution\n");
+        }
+        free(all);
+    }
+    MPI_Type_free(&block);
+    MPI_Bcast(&error, 1, MPI_INT, 0, cart);
+    return error;
+}
+
+int main(int argc, char **argv)
+{
+    int rank, procs, M, N, dims[2], coords[2], periods[2] = {0, 0};
+    int x0, y0, ni, nj, converged = 0, error = 0;
+    size_t size, limit, iter = 0;
+    double delta, eps, start, elapsed, time = 0;
+    double rho = 0, J = 0, norm = 0, residual = 0;
+    double *d, *b, *w, *r, *p, *ap;
+    char *end;
+
+    MPI_Init(&argc, &argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &procs);
+
+    M = read_size(argv[1]);
+    N = read_size(argv[2]);
+    delta = strtod(argv[3], &end);
+    if (!M || !N || !*argv[3] || *end || !isfinite(delta) || delta <= 0
+        || (double)M * N > INT_MAX) {
+        if (rank == 0)
+            fprintf(stderr, "Require M,N >= 2; M*N <= INT_MAX; delta > 0\n");
+        MPI_Finalize();
+        return 1;
+    }
+    if (!process_grid(M, N, procs, dims)) {
+        if (rank == 0)
+            fprintf(stderr, "No balanced process grid with block ratio in [1/2,2]\n");
+        MPI_Finalize();
+        return 1;
+    }
+
+    MPI_Cart_create(MPI_COMM_WORLD, 2, dims, periods, 0, &cart);
+    MPI_Comm_rank(cart, &rank);
+    MPI_Cart_coords(cart, rank, 2, coords);
+    MPI_Cart_shift(cart, 0, 1, &left, &right);
+    MPI_Cart_shift(cart, 1, 1, &down, &up);
+    split(M, dims[0], coords[0], &x0, &nx);
+    split(N, dims[1], coords[1], &y0, &ny);
+
+    ni = nx - (x0 + nx - 1 == M);
+    nj = ny - (y0 + ny - 1 == N);
+    width = nx + 2;
+    size = (size_t)width * (ny + 2);
+    limit = (size_t)(M - 1) * (N - 1);
+    hx = 5.0 / M;
+    hy = 5.0 / N;
+    cx = 1 / (hx * hx);
+    cy = 1 / (hy * hy);
+    eps = fmax(hx, hy);
+    eps *= eps;
+
+    d = calloc(size, sizeof(double));
+    b = calloc(size, sizeof(double));
+    w = calloc(size, sizeof(double));
+    r = calloc(size, sizeof(double));
+    p = calloc(size, sizeof(double));
+    ap = calloc(size, sizeof(double));
+    if (!d || !b || !w || !r || !p || !ap) {
+        fprintf(stderr, "Rank %d: not enough memory\n", rank);
+        MPI_Abort(cart, 1);
+    }
+    MPI_Type_vector(ny, 1, width, MPI_DOUBLE, &column);
+    MPI_Type_commit(&column);
+    MPI_Barrier(cart);
+    start = MPI_Wtime();
+
+    for (int j = 1; j <= nj; j++) {
+        for (int i = 1; i <= ni; i++) {
+            size_t k = (size_t)j * width + i;
+            double x = -1 + (x0 + i - 1) * hx;
+            double y = -1 + (y0 + j - 1) * hy;
+            double s = fraction(x, y), t = x + y;
+            d[k] = 2 * cx + 2 * cy + (1 - s) / (eps * eps);
+            b[k] = s + cx * (sin(t - hx) - 2 * sin(t) + sin(t + hx))
+                     + cy * (sin(t - hy) - 2 * sin(t) + sin(t + hy));
+            r[k] = b[k];
+            p[k] = r[k] / d[k];
+            rho += r[k] * p[k];
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &rho, 1, MPI_DOUBLE, MPI_SUM, cart);
+    converged = (rho == 0);
+
+    while (!converged && iter < limit) {
+        double sums[2] = {0, 0};
+        double pap, pp, rho_new, Jnew, alpha, beta;
+        iter++;
+        exchange(p);
+        for (int j = 1; j <= nj; j++) {
+            for (int i = 1; i <= ni; i++) {
+                size_t k = (size_t)j * width + i;
+                ap[k] = A(p, d, k);
+                sums[0] += p[k] * ap[k];
+                sums[1] += p[k] * p[k];
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, cart);
+        pap = sums[0];
+        pp = sums[1];
+        if (!isfinite(rho) || !isfinite(pap) || rho <= 0 || pap <= 0)
+            break;
+        alpha = rho / pap;
+        sums[0] = sums[1] = 0;
+        for (int j = 1; j <= nj; j++) {
+            for (int i = 1; i <= ni; i++) {
+                size_t k = (size_t)j * width + i;
+                double wn = w[k] + alpha * p[k];
+                double rn = r[k] - alpha * ap[k];
+                sums[0] += rn * rn / d[k];
+                sums[1] -= 0.5 * (b[k] + rn) * wn;
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, cart);
+        rho_new = sums[0];
+        Jnew = sums[1] * hx * hy;
+        if (!isfinite(Jnew) || !isfinite(rho_new))
+            break;
+
+        if (Jnew > J + 1e-12 * fmax(1, fabs(J))) {
+            exchange(w);
+            sums[0] = sums[1] = 0;
+            for (int j = 1; j <= nj; j++) {
+                for (int i = 1; i <= ni; i++) {
+                    size_t k = (size_t)j * width + i;
+                    r[k] = b[k] - A(w, d, k);
+                    p[k] = r[k] / d[k];
+                    sums[0] += r[k] * p[k];
+                    sums[1] -= 0.5 * (b[k] + r[k]) * w[k];
+                }
+            }
+            MPI_Allreduce(MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, cart);
+            rho = sums[0];
+            J = sums[1] * hx * hy;
+            converged = (rho == 0);
+            if (converged)
+                norm = 0;
+            continue;
+        }
+        beta = rho_new / rho;
+        norm = fabs(alpha) * sqrt(hx * hy * pp);
+        for (int j = 1; j <= nj; j++) {
+            for (int i = 1; i <= ni; i++) {
+                size_t k = (size_t)j * width + i;
+                w[k] += alpha * p[k];
+                r[k] -= alpha * ap[k];
+                p[k] = r[k] / d[k] + beta * p[k];
+            }
+        }
+        rho = rho_new;
+        J = Jnew;
+        converged = (norm < delta || rho == 0);
+    }
+
+    exchange(w);
+    for (int j = 1; j <= nj; j++) {
+        for (int i = 1; i <= ni; i++) {
+            size_t k = (size_t)j * width + i;
+            residual = fmax(residual, fabs(b[k] - A(w, d, k)));
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &residual, 1, MPI_DOUBLE, MPI_MAX, cart);
+    elapsed = MPI_Wtime() - start;
+    MPI_Reduce(&elapsed, &time, 1, MPI_DOUBLE, MPI_MAX, 0, cart);
+    if (rank == 0) {
+        printf("mode=mpi M=%d N=%d procs=%d px=%d py=%d iterations=%zu "
+               "time_s=%.6f step_norm=%.6e residual_inf=%.6e converged=%d\n",
+               M, N, procs, dims[0], dims[1], iter, time, norm, residual, converged);
+        if (!converged)
+            fprintf(stderr, "Method did not converge\n");
+    }
+    if (argc == 5 && converged)
+        error = save_solution(argv[4], w, M, N, rank, procs, dims);
+
+    free(d); free(b); free(w); free(r); free(p); free(ap);
+    MPI_Type_free(&column);
+    MPI_Comm_free(&cart);
+    MPI_Finalize();
+    return error || !converged;
+}
+
